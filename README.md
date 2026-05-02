@@ -309,3 +309,138 @@ how those backend concerns fit together in a compact but realistic SaaS system.
 - Error handling, logging, pagination, and OpenAPI quality
 - Pytest coverage for product-critical flows
 - Dockerized local development and CI-ready quality gates
+
+<!-- lead-level-notes:start -->
+
+## Lead-Level Architecture Notes
+
+### Problem
+
+Automation products need to handle external triggers, user-defined workflow steps, retries, execution logs, and AI actions without tying everything to one synchronous request. The difficult part is execution state and observability, not the CRUD around workflows.
+
+### Solution
+
+The backend models workspaces, workflows, triggers, steps, executions, logs, and analytics. Webhooks enqueue background executions, the engine runs steps in order, and mock AI/actions make the architecture runnable without paid integrations.
+
+### Architecture Overview
+
+This is a portfolio/simulation project, but it is structured around the same boundaries a production team would care about:
+
+- Frontend/client: External clients or frontend apps.
+- Backend API: FastAPI routes stay thin and delegate business rules to services.
+- Database: PostgreSQL is the source of truth for relational state, ownership, and auditability.
+- Redis: Used where the project needs queues, Pub/Sub, cache-ready paths, or rate-limit-ready primitives.
+- Background jobs: Workflow execution is asynchronous by design. Step retries are tracked near execution state so failed automations can be inspected and retried safely.
+- Integrations: Mock providers are kept behind service boundaries so real vendors can be added without changing API contracts.
+- Runtime flow: Requests validate identity and tenant access first, then call services that persist state, emit logs, and enqueue async work when needed.
+
+Key components:
+
+- FastAPI workflow and webhook API
+- PostgreSQL for workflows, steps, executions, and logs
+- Redis broker plus worker for async execution
+- Execution engine with action runners
+- Mock AI and mock HTTP integrations
+- Workspace RBAC and webhook secret validation
+
+### Mermaid Diagrams
+
+#### System Overview
+
+```mermaid
+flowchart LR
+  Client[API clients] --> API[FastAPI backend]
+  SDK[SDKs or integrations] --> API
+  API --> DB[(PostgreSQL)]
+  API --> Redis[(Redis)]
+  API --> Logs[Audit and execution logs]
+  Redis --> Async[Workers or realtime consumers]
+  Async --> DB
+  API --> Mock[Mock external integrations]
+```
+
+#### Workflow Execution Flow
+
+```mermaid
+sequenceDiagram
+  participant Trigger as Webhook/manual trigger
+  participant API
+  participant DB as PostgreSQL
+  participant Redis
+  participant Worker
+  participant Engine
+  Trigger->>API: Start workflow execution
+  API->>DB: Create queued execution
+  API->>Redis: Enqueue execution job
+  Worker->>Engine: Run ordered steps with context
+  Engine->>DB: Write step outputs and logs
+  Worker->>DB: Mark execution completed or failed
+```
+
+### Lead-Level Engineering Decisions
+
+- FastAPI keeps the API surface explicit, typed, and easy to document through OpenAPI.
+- PostgreSQL is used for durable relational state because the core domain depends on ownership, filtering, constraints, and audit history.
+- Service and repository layers keep route handlers small and make permission checks, workflows, and business rules easier to test.
+- Redis is used for lightweight async coordination, Pub/Sub, cache-ready access patterns, or rate limiting depending on the product shape.
+- Pydantic schemas define clear input/output contracts and avoid leaking ORM details into HTTP responses.
+- Docker Compose keeps the local runtime close to a real deployment without hiding the moving parts.
+- The project would need Kafka or another event stream when message volume, replay, ordering, or cross-service consumers outgrow Redis queues or Pub/Sub.
+- Kubernetes would make sense once multiple API/worker replicas, autoscaling, secrets management, and rollout strategy become operational concerns.
+- Object storage becomes necessary when user-uploaded files, exports, or artifacts should not live on local disk.
+
+### Production Considerations
+
+- Rate limiting should be applied to authentication, public ingestion, webhook, and API-key protected endpoints.
+- Important POST endpoints should support idempotency keys when clients may retry after timeouts.
+- Workers should record retry attempts, terminal failures, and enough context for support/debugging.
+- Structured logging should include request IDs, actor IDs, tenant/workspace IDs, and resource IDs where safe.
+- Health checks should distinguish process health from dependency readiness for database, Redis, and workers.
+- Error responses should stay consistent and avoid leaking internal exception details.
+- Pagination and filtering should be mandatory for list endpoints that can grow with customer usage.
+- Validation should happen at the API boundary and again inside domain services for sensitive state transitions.
+- Audit logs should be append-only from the application's point of view and easy to filter by actor/action/resource.
+
+### Security Considerations
+
+- JWT secrets and database credentials belong in environment variables or a secret manager, never in source code.
+- Passwords should be hashed with a slow password hashing algorithm and never logged.
+- API keys should be shown only once, stored hashed, scoped to the smallest useful surface, and revocable.
+- RBAC or workspace membership checks should happen before returning or mutating tenant-owned resources.
+- Tenant/workspace isolation should be tested with explicit cross-tenant access attempts.
+- Input validation should cover request bodies, path parameters, uploaded files, and integration payloads.
+- Safe defaults matter: deny by default, keep production actions stricter, and prefer explicit allow lists.
+- The most important security boundary in this project is workspace permissions and webhook secret validation.
+
+### Observability
+
+- Request logs should capture method, path, status, latency, and correlation ID.
+- Domain logs should capture state transitions such as queued, processing, completed, failed, revoked, or retried.
+- Audit logs explain who changed what and when.
+- Metrics/analytics endpoints provide a product-facing view of usage, failure rates, and operational health.
+- `/health` gives a basic load balancer check; production would add dependency checks and build/version metadata.
+- Error tracking can be mocked locally, but production should send exceptions to Sentry or a similar system.
+- Realtime log streams, where present, are for operator feedback and should not replace persisted logs.
+
+### Scaling Strategy
+
+- MVP: one API instance, one PostgreSQL database, one Redis instance, and one worker process is enough to validate the product shape.
+- Next step: run multiple API replicas, separate worker queues by workload, and add indexes for tenant ID, status, timestamps, and foreign keys.
+- Caching: cache read-heavy reference data carefully and keep invalidation tied to writes or versioned configs.
+- Queues: keep short jobs on Redis; move to Kafka, Redpanda, or a managed queue when replay, ordering, or long retention are needed.
+- Database: use connection pooling, query plans, and read replicas before introducing unnecessary data stores.
+- Horizontal scaling should preserve tenant isolation, idempotency, and clear ownership of background jobs.
+- This system would most likely need a stronger event backbone when high webhook volume or long-running workflow steps.
+
+### Future Improvements
+
+- Add durable step-level idempotency keys
+- Add a visual workflow editor schema contract
+- Move high-volume webhook ingestion to Kafka or a stream processor
+- Kubernetes manifests or Helm charts once runtime topology matters.
+- OpenTelemetry traces across API, workers, database calls, and external integrations.
+- Sentry or another error tracker for production exception triage.
+- Prometheus and Grafana dashboards for latency, queue depth, throughput, and failure rates.
+- More contract and integration tests around permission boundaries and failure paths.
+
+<!-- lead-level-notes:end -->
